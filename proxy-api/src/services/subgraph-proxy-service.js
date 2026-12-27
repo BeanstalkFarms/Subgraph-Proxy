@@ -210,16 +210,18 @@ class SubgraphProxyService {
       );
     } else if (failedEndpoints.length > 0) {
       // Prefer the reason given by an endpoint which did respond
-      const error = errors.find((e) => !(e instanceof EndpointTimeoutError));
+      const error =
+        errors.find((e) => !(e instanceof EndpointError)) ?? errors.find((e) => !(e instanceof EndpointTimeoutError));
       if (!error) {
         throw errors[0];
       }
+      const reason = error instanceof EndpointError ? error : new RequestError(error.message);
 
       if (new Date() - SubgraphState.getLatestSubgraphErrorCheck(subgraphName) < 60 * 1000) {
         if (SubgraphState.allHaveErrors(subgraphName)) {
           throw new EndpointError('Subgraph is unable to process this request and may be offline.');
         } else {
-          throw new RequestError(error.message);
+          throw reason;
         }
       }
 
@@ -249,8 +251,8 @@ class SubgraphProxyService {
         }
         throw new EndpointError('Subgraph is unable to process this request and may be offline.');
       } else {
-        // The endpoint is responsive and therefore the user constructed a bad request
-        throw new RequestError(error.message);
+        // The endpoint is responsive and therefore the user constructed a bad request, unless it could not be reached
+        throw reason;
       }
     } else if (unsyncdEndpoints.length > 0) {
       throw new EndpointError('Subgraph has not yet indexed up to the latest block.');
