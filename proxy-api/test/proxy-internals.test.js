@@ -5,6 +5,7 @@ const SubgraphClients = require('../src/datasources/subgraph-clients');
 const ChainState = require('../src/utils/state/chain');
 const RequestError = require('../src/error/request-error');
 const EndpointError = require('../src/error/endpoint-error');
+const EndpointTimeoutError = require('../src/error/endpoint-timeout-error');
 const { captureAndReturn } = require('./utils/capture-args');
 
 const beanResponse = require('./mock-responses/bean.json');
@@ -121,6 +122,47 @@ describe('Subgraph Proxy - Core', () => {
       expect(endpointArgCapture[1]).toEqual(['beanstalk', [0], [0], null]);
       expect(endpointArgCapture[2]).toEqual(['beanstalk', [0, 1], [0, 1], null]);
       expect(endpointArgCapture[3]).toEqual(['beanstalk']);
+    });
+    test('Second endpoint succeeds after the first timed out', async () => {
+      jest
+        .spyOn(SubgraphClients, 'makeCallableClient')
+        .mockImplementationOnce(async () => async () => {
+          throw new EndpointTimeoutError();
+        })
+        .mockResolvedValueOnce(async () => beanResponse);
+
+      await expect(SubgraphProxyService._getQueryResult('bean', 'graphql query')).resolves.not.toThrow();
+
+      expect(endpointArgCapture[1]).toEqual(['bean', [0], [0], null]);
+      // Avoided by the next requests
+      expect(SubgraphState.isRecentlyHavingError(0, 'bean')).toBe(true);
+    });
+    test('Both endpoints time out', async () => {
+      jest.spyOn(SubgraphClients, 'makeCallableClient').mockImplementation(async () => async () => {
+        throw new EndpointTimeoutError();
+      });
+      const checkFatalError = jest.spyOn(SubgraphStatusService, 'checkFatalError').mockResolvedValue(undefined);
+
+      await expect(SubgraphProxyService._getQueryResult('bean', 'graphql query')).rejects.toMatchObject({
+        statusCode: 504
+      });
+      expect(EndpointBalanceUtil.chooseEndpoint).toHaveBeenCalledTimes(3);
+      expect(checkFatalError).not.toHaveBeenCalled();
+    });
+    test('One endpoint times out - user error on the other', async () => {
+      jest
+        .spyOn(SubgraphClients, 'makeCallableClient')
+        .mockImplementationOnce(async () => async () => {
+          throw new EndpointTimeoutError();
+        })
+        .mockImplementationOnce(async () => async () => {
+          throw new Error('Generic failure reason');
+        });
+      jest.spyOn(SubgraphStatusService, 'checkFatalError').mockResolvedValue(undefined);
+
+      const error = await SubgraphProxyService._getQueryResult('bean', 'graphql query').catch((e) => e);
+      expect(error).toBeInstanceOf(RequestError);
+      expect(error.message).toEqual('Generic failure reason');
     });
     test('One endpoint is out of sync', async () => {
       jest
@@ -257,6 +299,69 @@ describe('Subgraph Proxy - Core', () => {
       expect(EndpointBalanceUtil.chooseEndpoint).toHaveBeenCalledTimes(4);
       expect(endpointArgCapture[2]).toEqual(['bean', [], [0], null]);
       expect(endpointArgCapture[3]).toEqual(['bean', [], [0, 1], null]);
+    });
+  });
+
+  describe('Retry pauses and limit', () => {
+    let now;
+    let pauses;
+
+    beforeEach(() => {
+      now = Date.now();
+      pauses = [];
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      jest.spyOn(global, 'setTimeout').mockImplementation((fn, delay) => {
+        now += delay;
+        pauses.push(delay);
+        fn();
+      });
+      jest.spyOn(EnvUtil, 'endpointsForSubgraph').mockReturnValue([0]);
+      jest.spyOn(EndpointBalanceUtil, 'chooseEndpoint').mockReset().mockResolvedValue(0);
+      jest.spyOn(SubgraphState, 'getEndpointChain').mockReturnValue('ethereum');
+    });
+    afterEach(() => {
+      Date.now.mockRestore();
+      global.setTimeout.mockRestore();
+      jest.spyOn(EnvUtil, 'endpointsForSubgraph').mockReturnValue([0, 1]);
+    });
+
+    const blockNotIndexed = async () => {
+      throw new Error(
+        `has only indexed up to block number 20581042 and data for block number ${responseBlock} is therefore not yet available`
+      );
+    };
+
+    test('Pauses until the requested block is indexed', async () => {
+      jest
+        .spyOn(SubgraphClients, 'makeCallableClient')
+        .mockResolvedValueOnce(blockNotIndexed)
+        .mockResolvedValueOnce(blockNotIndexed)
+        .mockResolvedValueOnce(async () => beanResponse);
+
+      await expect(SubgraphProxyService._getQueryResult('bean', 'graphql query')).resolves.not.toThrow();
+      expect(pauses).toEqual([500, 1000]);
+    });
+    test('Gives up if the requested block does not get indexed', async () => {
+      jest.spyOn(SubgraphClients, 'makeCallableClient').mockResolvedValue(blockNotIndexed);
+      const start = now;
+
+      const error = await SubgraphProxyService._getQueryResult('bean', 'graphql query').catch((e) => e);
+      expect(error).toBeInstanceOf(EndpointError);
+      expect(error.statusCode).toEqual(503);
+      expect(pauses.slice(0, 5)).toEqual([500, 1000, 2000, 4000, 4000]);
+      expect(now - start).toBeLessThanOrEqual(35000);
+      expect(now - start).toBeGreaterThan(30000);
+    });
+    test('Retries an outdated response once without a pause', async () => {
+      SubgraphState.updateStatesWithResult(0, 'bean', beanResponse);
+      jest
+        .spyOn(SubgraphClients, 'makeCallableClient')
+        .mockResolvedValueOnce(async () => beanBehindResponse)
+        .mockResolvedValueOnce(async () => beanResponse);
+
+      await expect(SubgraphProxyService._getQueryResult('bean', 'graphql query')).resolves.not.toThrow();
+      expect(SubgraphClients.makeCallableClient).toHaveBeenCalledTimes(2);
+      expect(pauses).toEqual([]);
     });
   });
 
