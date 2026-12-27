@@ -137,8 +137,9 @@ class SubgraphState {
     SubgraphState.setLastEndpointResultTimestamp(endpointIndex, subgraphName);
     SubgraphState.setEndpointDeployment(endpointIndex, subgraphName, queryResult._meta.deployment);
     SubgraphState.setEndpointChain(endpointIndex, subgraphName, queryResult.version.chain);
-    SubgraphState.setEndpointBlock(endpointIndex, subgraphName, queryResult._meta.block.number);
-    SubgraphState.setEndpointVersion(endpointIndex, subgraphName, queryResult.version.versionNumber);
+    // These are not awaited. The request itself reports it if the chain head is unavailable.
+    SubgraphState.setEndpointBlock(endpointIndex, subgraphName, queryResult._meta.block.number).catch(() => {});
+    SubgraphState.setEndpointVersion(endpointIndex, subgraphName, queryResult.version.versionNumber).catch(() => {});
     SubgraphState.setEndpointHasErrors(endpointIndex, subgraphName, false);
   }
 

@@ -2,6 +2,7 @@ const SubgraphClients = require('../datasources/subgraph-clients');
 const EndpointBalanceUtil = require('../utils/load/endpoint-balance');
 const GraphqlQueryUtil = require('../utils/graph-query');
 const EndpointError = require('../error/endpoint-error');
+const EndpointTimeoutError = require('../error/endpoint-timeout-error');
 const RequestError = require('../error/request-error');
 const RateLimitError = require('../error/rate-limit-error');
 const SubgraphState = require('../utils/state/subgraph');
@@ -10,6 +11,12 @@ const LoggingUtil = require('../utils/logging');
 const EnvUtil = require('../utils/env');
 const DiscordUtil = require('../utils/discord');
 const SubgraphStatusService = require('./subgraph-status-service');
+
+// Pause before asking again for a block which is not indexed yet. Doubles up to the maximum.
+const RETRY_PAUSE_MS = 500;
+const MAX_RETRY_PAUSE_MS = 4000;
+// No further retry starts later than this after the request came in
+const RETRY_LIMIT_MS = 35000;
 
 class SubgraphProxyService {
   // Proxies a subgraph request, accounting for version numbers and indexed blocks
@@ -77,7 +84,21 @@ class SubgraphProxyService {
     staleVersionEndpoints,
     endpointHistory
   ) {
+    const retryDeadline = Date.now() + RETRY_LIMIT_MS;
+    let retryPause = RETRY_PAUSE_MS;
+    const pauseBeforeRetry = async () => {
+      if (endpointHistory.length < EnvUtil.endpointsForSubgraph(subgraphName).length) {
+        return; // There may be another endpoint which was not tried yet
+      }
+      if (Date.now() + retryPause > retryDeadline) {
+        throw new EndpointError('Subgraph has not yet indexed up to the latest block.', 503);
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryPause));
+      retryPause = Math.min(retryPause * 2, MAX_RETRY_PAUSE_MS);
+    };
+
     const errors = [];
+    let outdatedResults = 0;
     const requiredBlock = GraphqlQueryUtil.maxRequestedBlock(query);
     let endpointIndex;
     while (
@@ -98,6 +119,7 @@ class SubgraphProxyService {
           break; // Will likely result in rethrowing a different RateLimitError
         }
         if (await this._isRetryableBlockException(e, endpointIndex, subgraphName)) {
+          await pauseBeforeRetry();
           continue;
         } else {
           failedEndpoints.push(endpointIndex);
@@ -127,7 +149,11 @@ class SubgraphProxyService {
           return queryResult;
         }
         // The endpoint is in sync, but a more recent response had previously been given, either for this endpoint or
-        // another. Do not accept this response. A valid response is expected on the next attempt
+        // another. Do not accept this response. A valid response is expected on the next attempt, therefore the first
+        // retry is immediate.
+        if (++outdatedResults > 1) {
+          await pauseBeforeRetry();
+        }
       }
     }
     await this._throwFailureReason(subgraphName, errors, failedEndpoints, unsyncdEndpoints, staleVersionEndpoints);
@@ -183,11 +209,19 @@ class SubgraphProxyService {
         'The server is currently experiencing high traffic and cannot process your request. Please try again later.'
       );
     } else if (failedEndpoints.length > 0) {
+      // Prefer the reason given by an endpoint which did respond
+      const error =
+        errors.find((e) => !(e instanceof EndpointError)) ?? errors.find((e) => !(e instanceof EndpointTimeoutError));
+      if (!error) {
+        throw errors[0];
+      }
+      const reason = error instanceof EndpointError ? error : new RequestError(error.message);
+
       if (new Date() - SubgraphState.getLatestSubgraphErrorCheck(subgraphName) < 60 * 1000) {
         if (SubgraphState.allHaveErrors(subgraphName)) {
           throw new EndpointError('Subgraph is unable to process this request and may be offline.');
         } else {
-          throw new RequestError(errors[0].message);
+          throw reason;
         }
       }
 
@@ -217,8 +251,8 @@ class SubgraphProxyService {
         }
         throw new EndpointError('Subgraph is unable to process this request and may be offline.');
       } else {
-        // The endpoint is responsive and therefore the user constructed a bad request
-        throw new RequestError(errors[0].message);
+        // The endpoint is responsive and therefore the user constructed a bad request, unless it could not be reached
+        throw reason;
       }
     } else if (unsyncdEndpoints.length > 0) {
       throw new EndpointError('Subgraph has not yet indexed up to the latest block.');
